@@ -6,8 +6,8 @@ Current prompt (2026-12-25): 帳號文件逼近 Firestore 單一文件 1 MiB 上
 - 同步失敗（離線、逾時、被拒、載入失敗）依 5 秒／30 秒／2 分／10 分重試，設定頁新增「雲端同步」狀態，連續失敗會提示玩家不要清除瀏覽器資料。
 - Firebase SDK 與 replaySync 先 fetch 再 import：下載失敗後同一頁可恢復。交易逾時後才成功時比對內容，相同就直接結算，不再重跑。
 - `firestore.rules`／`firestore.indexes.json` 新增 replays；規則必須先於前端部署，改規則後要跑 `npm run test:rules`。
-- PWA 版本升為 `2026.12.25-V1`。initial JS graph gzip 距上限 280000 不到 200 bytes，下次改動前要先騰出空間。
-- 待辦：部署規則與索引、部署前端、搬移舊區玩家紀錄並唯讀核對。
+- PWA 版本升為 `2026.12.25-V2`（CI 固定 ubuntu-24.04：ubuntu-latest 換成 26.04 後 Playwright 1.58.2 與全域 tsc 失效）。initial JS graph gzip 距上限 280000 不到 200 bytes，下次改動前要先騰出空間。
+- 規則與索引已部署。待辦：部署前端、搬移舊區玩家紀錄並唯讀核對。
 
 Current prompt (2026-07-30): 找出連續對戰第二局結果不同步問題，修復並以 S10+ / i11 實體 PWA 完整驗證。
 
