@@ -486,6 +486,17 @@ export const de: Widen<Locale> = {
   },
 
   // ── Firebase / leaderboard ──────────────────────────────────────────
+  cloudSync: {
+    label: 'Cloud-Synchronisierung',
+    failed:
+      'Cloud-Synchronisierung fehlgeschlagen, wird automatisch erneut versucht. Bitte lösche bis zum Abschluss keine Browserdaten.',
+    synced: 'Synchronisiert',
+    pending: 'Noch nicht synchronisiert. Wird automatisch erneut versucht.',
+    keepData:
+      'Deine Rekorde sind noch auf diesem Gerät. Bitte lösche bis zum Abschluss der Synchronisierung keine Browserdaten.',
+    idle: 'Warten auf Synchronisierung',
+    lastSuccess: 'Zuletzt erfolgreich: {time}',
+  },
   firebase: {
     disabled: 'Firebase-Rangliste nicht aktiviert.',
     noRecords: 'Noch keine Erstl\u00F6ser-Eintr\u00E4ge',

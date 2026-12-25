@@ -5,6 +5,7 @@ import { getAudioSettings, saveAudioSettings, type AudioSettings } from '../../g
 import { getDocumentTheme, setDocumentTheme } from '../../game/coreUiBridge';
 import { SK } from '../../storage/keys';
 import { MusicLibrary } from './MusicLibrary';
+import { CloudSyncRow } from './CloudSyncRow';
 
 function VolumeSlider({
   value,
@@ -198,6 +199,7 @@ export function SettingsModal(): ReactElement {
           onVolume={(v) => apply({ bgmVolume: v })}
         />
         <MusicLibrary />
+        <CloudSyncRow />
 
         <div
           style={{

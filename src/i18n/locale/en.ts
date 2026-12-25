@@ -503,6 +503,15 @@ export const en: Widen<Locale> = {
   },
 
   // ── Firebase / leaderboard ──────────────────────────────────────────
+  cloudSync: {
+    label: 'Cloud sync',
+    failed: 'Cloud sync failed and will retry automatically. Please don’t clear your browser data until it finishes.',
+    synced: 'Synced',
+    pending: 'Not synced yet. Will retry automatically.',
+    keepData: 'Your records are still on this device. Please don’t clear your browser data until sync finishes.',
+    idle: 'Waiting to sync',
+    lastSuccess: 'Last success: {time}',
+  },
   firebase: {
     disabled: 'Firebase leaderboard not enabled.',
     noRecords: 'No first-clear records yet',

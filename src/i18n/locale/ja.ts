@@ -478,6 +478,16 @@ export const ja: Widen<Locale> = {
   },
 
   // ── Firebase / leaderboard ──────────────────────────────────────────
+  cloudSync: {
+    label: 'クラウド同期',
+    failed:
+      'クラウド同期に失敗しました。自動的に再試行します。同期が完了するまでブラウザのデータを消去しないでください',
+    synced: '同期済み',
+    pending: '未同期です。自動的に再試行します',
+    keepData: '記録はこの端末に残っています。同期が完了するまでブラウザのデータを消去しないでください',
+    idle: '同期待ち',
+    lastSuccess: '最終成功：{time}',
+  },
   firebase: {
     disabled: 'Firebase ランキングは未有効です。',
     noRecords: 'まだ初クリア記録がありません',

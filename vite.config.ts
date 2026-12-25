@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 // @ts-expect-error Build helper is intentionally shared with Node release scripts.
@@ -7,10 +7,64 @@ import { appEditionPlugin, selectedEdition } from './scripts/app-edition-build.m
 const deployTarget = process.env.DEPLOY_TARGET;
 const base = deployTarget === 'github-pages' ? '/sudokuzen/' : '/';
 
-export default defineConfig(({ mode }) => ({
-  define: mode === 'test' ? {} : { 'import.meta.env.VITE_APP_EDITION': JSON.stringify(selectedEdition()) },
+/** Lists that src/firebase/downloadFirst.ts gets, and the module whose dynamic imports each list covers. */
+const downloadLists = {
+  __SDK_FILES__: '/src/firebase/runtime.ts',
+  __REPLAY_SYNC_FILES__: '/src/firebase/replaySyncLoader.ts',
+};
+
+/** Fills in the lists with every file those imports need, apart from the ones the page starts with. */
+function downloadListsPlugin(): Plugin {
+  const filled = new Set<string>();
+  return {
+    name: 'download-lists',
+    apply: 'build',
+    // File names are still placeholders here, so the final names become part of this chunk's own hash.
+    renderChunk(code, _chunk, _options, { chunks }) {
+      const withImports = (names: string[], files = new Set<string>()): Set<string> => {
+        for (const name of names) {
+          if (files.has(name) || !chunks[name]) continue;
+          files.add(name);
+          withImports(chunks[name].imports, files);
+        }
+        return files;
+      };
+      const all = Object.values(chunks);
+      const startup = withImports(all.filter((chunk) => chunk.isEntry).map((chunk) => chunk.fileName));
+      let output = code;
+      for (const [marker, source] of Object.entries(downloadLists)) {
+        if (!code.includes(marker)) continue;
+        let files: string[] = [];
+        if (selectedEdition() === 'pwa') {
+          const importer = [...this.getModuleIds()].find((id) => id.endsWith(source));
+          const targets = importer ? this.getModuleInfo(importer)!.dynamicallyImportedIds : [];
+          const entries = targets.map((id) => {
+            const chunk = all.find((item) => item.facadeModuleId === id || item.moduleIds.includes(id));
+            return chunk?.fileName ?? this.error(`No file contains ${id}`);
+          });
+          files = [...withImports(entries)].filter((name) => !startup.has(name));
+          if (!files.length) this.error(`${marker} would be empty`);
+        }
+        output = output.replaceAll(marker, JSON.stringify(files));
+        filled.add(marker);
+      }
+      return output === code ? null : { code: output, map: null };
+    },
+    generateBundle() {
+      if (selectedEdition() !== 'pwa') return;
+      for (const marker of Object.keys(downloadLists))
+        if (!filled.has(marker)) this.error(`${marker} was not found in the build`);
+    },
+  };
+}
+
+export default defineConfig(({ mode, command }) => ({
+  define: {
+    ...(mode === 'test' ? {} : { 'import.meta.env.VITE_APP_EDITION': JSON.stringify(selectedEdition()) }),
+    ...(command === 'serve' ? Object.fromEntries(Object.keys(downloadLists).map((marker) => [marker, '[]'])) : {}),
+  },
   base,
-  plugins: mode === 'test' ? [react()] : [react(), appEditionPlugin(__dirname)],
+  plugins: mode === 'test' ? [react()] : [react(), appEditionPlugin(__dirname), downloadListsPlugin()],
   resolve: {
     alias: { '@': path.resolve(__dirname, './src') },
   },

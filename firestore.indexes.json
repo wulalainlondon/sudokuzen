@@ -30,6 +30,11 @@
       "collectionGroup": "legacy_history",
       "fieldPath": "payload",
       "indexes": []
+    },
+    {
+      "collectionGroup": "replays",
+      "fieldPath": "payload",
+      "indexes": []
     }
   ]
 }

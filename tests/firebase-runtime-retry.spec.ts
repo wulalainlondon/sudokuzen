@@ -57,3 +57,42 @@ it('does not retain a successful script request that provided no configuration',
   configWindow.SUDOKU_FIREBASE_CONFIG = { projectId: 'fixture' };
   expect(await ensureFirebaseRuntime()).toBe(firebase);
 });
+
+it('downloads the SDK before importing it, reports the file that failed and recovers on the same page', async () => {
+  const url = `${window.location.origin}/assets/index.esm-x.js`;
+  const downloadFirst = vi.fn<(files: string[]) => Promise<void>>();
+  downloadFirst.mockRejectedValueOnce(new Error(`Download failed: ${url}`)).mockResolvedValue(undefined);
+  vi.doMock('../src/firebase/downloadFirst', () => ({ downloadFirst }));
+  try {
+    configWindow.SUDOKU_FIREBASE_CONFIG = { projectId: 'fixture' };
+    const runtime = await import('../src/firebase/runtime');
+    await expect(runtime.ensureFirebaseRuntime()).rejects.toThrow('Download failed');
+    expect(runtime.hasFirebaseSdkLoadFailure()).toBe(true);
+    expect(runtime.getFirebaseSdkFailureUrl()).toBe(url);
+    expect(await runtime.ensureFirebaseRuntime()).toBe(firebase);
+    expect(downloadFirst).toHaveBeenCalledTimes(2);
+    expect(runtime.hasFirebaseSdkLoadFailure()).toBe(false);
+    expect(runtime.getFirebaseSdkFailureUrl()).toBeNull();
+  } finally {
+    vi.doUnmock('../src/firebase/downloadFirst');
+  }
+});
+
+it('keeps the 8 second limit on loading the SDK and reuses the download that is still running', async () => {
+  vi.useFakeTimers();
+  let finish = () => {};
+  const download = new Promise<void>((resolve) => (finish = resolve));
+  vi.doMock('../src/firebase/downloadFirst', () => ({ downloadFirst: () => download }));
+  try {
+    configWindow.SUDOKU_FIREBASE_CONFIG = { projectId: 'fixture' };
+    const { ensureFirebaseRuntime, hasFirebaseSdkLoadFailure } = await import('../src/firebase/runtime');
+    const slow = expect(ensureFirebaseRuntime()).rejects.toThrow('Firebase SDK load timed out');
+    await vi.advanceTimersByTimeAsync(8000);
+    await slow;
+    expect(hasFirebaseSdkLoadFailure()).toBe(true);
+    finish();
+    expect(await ensureFirebaseRuntime()).toBe(firebase);
+  } finally {
+    vi.doUnmock('../src/firebase/downloadFirst');
+  }
+});

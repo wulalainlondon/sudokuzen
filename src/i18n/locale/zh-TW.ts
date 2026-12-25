@@ -487,6 +487,15 @@ export const zhTW = {
   },
 
   // ── Firebase / leaderboard ──────────────────────────────────────────
+  cloudSync: {
+    label: '雲端同步',
+    failed: '雲端同步失敗，會自動重試。同步完成前請不要清除瀏覽器資料',
+    synced: '已同步',
+    pending: '尚未同步，會自動重試',
+    keepData: '紀錄還在這台裝置，同步完成前請不要清除瀏覽器資料',
+    idle: '等待同步',
+    lastSuccess: '上次成功：{time}',
+  },
   firebase: {
     disabled: '尚未啟用 Firebase 排行。',
     noRecords: '尚無玩家首通紀錄',

@@ -18,6 +18,7 @@
 - PWA 延續舊雙人勝敗、連勝、對手紀錄與已解鎖內容；iOS 的新戰績獨立累計。舊雙人原始紀錄仍可在統計頁查看及匯出。PWA 以舊紀錄加分流後紀錄顯示累計，底層新計數保留原格式，以相容仍使用前一版的頁面。
 - 原 `[DEFAULT]` 登入只讀取相符 UID 的舊玩家檔案，不建立新的舊帳號。新版本使用自己的 named Auth app；遷移時不改寫原本的旅程解鎖標記。
 - 舊雙人歷史另存為目前版本私有 `player_profiles/{playerId}/legacy_history`，以最多 200,000 字元的 JSON 字串分段，避免 Firestore 文件大小與巢狀深度限制。所有分段與目前進度寫入完成，才標記遷移成功；中斷後可重試，來源不刪除。
+- PWA 的重播另存 `player_profiles/{playerId}/replays/{replayId}`，玩家檔案只留成績與 `replayId`（`模式_關卡編號_時間_星數或提交次數`）。重播確認寫入後，該關成績才寫進玩家檔案；上傳失敗的關卡維持雲端原值並自動重試，設定頁顯示同步狀態。同一匿名身分的本機重播遺失時，載入後依 `replayId` 補回。iOS 與分服前來源不使用此子集合。
 - PWA 的關卡準備、暫停與通關榜直接顯示既有首通榜，同時另列目前盤面的模式／指紋榜；兩份榜不混排，因為部分舊題目已更新。iOS 的關卡準備頁保留可展開的「分流前歷史榜」。舊榜沒有平台標記，原始榜單完整保留。
 - 更新時仍有舊房號者，整個頁面維持舊身分與服務至該房結束；回到選關頁後重新載入，再開始分服。舊房清除後禁止另開舊房。
 
@@ -27,13 +28,13 @@ PWA 使用 `npm run build:firebase`，GitHub Pages 使用 `DEPLOY_TARGET=github-
 
 iOS 使用 `npm run ios:prepare`，它固定 `APP_EDITION=ios`，並驗證包內 `app-edition.json`、目前 Firebase 專案、對戰 host、遷移用來源設定及無除錯覆寫。執行前須備妥 gitignored 的 `public/firebase-config.js` 與 `public/firebase-config.ios.js`；可由 Firebase CLI 的 SDK JSON 透過 `scripts/write-firebase-runtime-config.mjs` 產生。
 
-後端部署為 `wrangler deploy --env pwa` / `--env ios`。PWA Firestore 使用 `firebase.json`，iOS 使用 `firebase.ios.json`；保留原 Worker 與 PWA 根集合規則以相容尚未更新的客戶端。
+後端部署為 `wrangler deploy --env pwa` / `--env ios`。PWA Firestore 使用 `firebase.json`，iOS 使用 `firebase.ios.json`；保留原 Worker 與 PWA 根集合規則以相容尚未更新的客戶端。修改 `firestore.rules` 後要執行 `npm run test:rules`（使用本機模擬器，需要 Java，不連正式專案）。
 
 `scripts/verify-edition-backends.mjs` 以臨時匿名 QA 帳號驗證正式服務的跨版本、跨專案、跨擁有者拒絕與排行榜交易，最後清理測試資料和帳號。`duo-party/src/edition-qa.mjs` 驗證本機兩個環境同房號仍互不相通。`scripts/verify-edition-ui.mjs` 驗證 Chromium / WebKit 的手機畫面、匯出、歷史榜與完整雙人對局；此項 UI 測試只替換 Firebase 身分與儲存，對戰使用實際本機 Worker。執行 UI 測試前重啟兩個 Vite server，避免 HMR timestamp 造成測試直接 import 的模組與產品模組重複。
 
 ## 刪除與回復
 
-刪除玩家資料只清理目前版本的玩家檔案、存檔、歷史備份、排行榜索引／成績、在線狀態與主辦房索引，再刪除目前 named Auth 帳號；不刪除其他版本及分服前來源的帳號／資料。來源 `[DEFAULT]` 在本機登出，原本資料仍可供舊版使用；來源資料另行清除可透過支援申請。完成的 DO 房間依既有 24 小時 TTL 移除。
+刪除玩家資料只清理目前版本的玩家檔案、存檔、歷史備份、重播（僅 PWA）、排行榜索引／成績、在線狀態與主辦房索引，再刪除目前 named Auth 帳號；不刪除其他版本及分服前來源的帳號／資料。來源 `[DEFAULT]` 在本機登出，原本資料仍可供舊版使用；來源資料另行清除可透過支援申請。完成的 DO 房間依既有 24 小時 TTL 移除。
 
 回復前端時不可刪除新資料區。已遷移玩家的進度與新戰績保留在各自 named app / namespace；不得用舊前端回復後的來源成績覆寫新榜。舊 Worker 維持部署，供尚未更新者及更新中舊房使用。正式發布先驗證隔離後端，再更新 PWA，並在新 iOS Build 通過驗證後替換送審版本。
 

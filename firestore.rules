@@ -138,6 +138,25 @@ service cloud.firestore {
             && request.resource.data.ownerUid == request.auth.uid
             && request.resource.data.playerId == playerId;
       }
+      // One replay per score. The ID repeats the score, so a replay cannot be attached to another result.
+      match /replays/{replayId} {
+        allow get, list, delete: if editionAllowed(edition) && ownsPlayer(playerId);
+        allow create, update: if editionAllowed(edition) && ownsPlayer(playerId)
+            && request.resource.data.ownerUid == request.auth.uid
+            && request.resource.data.playerId == playerId
+            && request.resource.data.keys().hasOnly(
+                ['ownerUid', 'playerId', 'kind', 'levelId', 'time', 'score', 'payload', 'updatedAt'])
+            && request.resource.data.kind in ['classic', 'speed', 'practice', 'duo']
+            && request.resource.data.levelId is string
+            && request.resource.data.levelId.matches('^-?[0-9]{1,20}$')
+            && request.resource.data.time is int
+            && request.resource.data.score is int
+            && replayId == request.resource.data.kind + '_' + request.resource.data.levelId
+                + '_' + string(request.resource.data.time) + '_' + string(request.resource.data.score)
+            && request.resource.data.payload is string
+            && request.resource.data.payload.size() < 900000
+            && request.resource.data.updatedAt == request.time;
+      }
     }
     match /editions/{edition}/level_first_clears/{boardKey}/players/{playerId} {
       allow read: if editionAllowed(edition);

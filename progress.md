@@ -1,5 +1,14 @@
 Original prompt: 幫我用這個檢查我的關卡 是否都是唯一解
 
+Current prompt (2026-12-25): 帳號文件逼近 Firestore 單一文件 1 MiB 上限，把重播拆成子文件；兩位玩家目前只用 PWA。
+
+- 重播改存 `editions/pwa/player_profiles/{playerId}/replays/{kind}_{levelId}_{time}_{score}`；確認上傳後才在交易內寫成績，上傳失敗沿用雲端原值，成績與重播不會錯配。
+- 同步失敗（離線、逾時、被拒、載入失敗）依 5 秒／30 秒／2 分／10 分重試，設定頁新增「雲端同步」狀態，連續失敗會提示玩家不要清除瀏覽器資料。
+- Firebase SDK 與 replaySync 先 fetch 再 import：下載失敗後同一頁可恢復。交易逾時後才成功時比對內容，相同就直接結算，不再重跑。
+- `firestore.rules`／`firestore.indexes.json` 新增 replays；規則必須先於前端部署，改規則後要跑 `npm run test:rules`。
+- PWA 版本升為 `2026.12.25-V1`。initial JS graph gzip 距上限 280000 不到 200 bytes，下次改動前要先騰出空間。
+- 待辦：部署規則與索引、部署前端、搬移舊區玩家紀錄並唯讀核對。
+
 Current prompt (2026-07-30): 找出連續對戰第二局結果不同步問題，修復並以 S10+ / i11 實體 PWA 完整驗證。
 
 - 13:00 後 i11 已真正加入主畫面：SpringBoard Web Clip `Sudoku` 存在，`com.apple.webapp` 前景、無 Safari 工具列，實機截圖讀到 V6。

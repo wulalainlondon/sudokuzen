@@ -1,5 +1,6 @@
 import type { SudokuWindow } from '../facade/windowTypes';
 import type { FirestoreDbLike } from '../game/state';
+import { downloadFirst } from './downloadFirst';
 import { ACTIVE_EDITION, TARGET_EDITION, assertEditionProject, LEGACY_PROJECT_ID } from '../platform/appEdition';
 
 interface FirestoreNamespace {
@@ -58,11 +59,15 @@ export function getFirebaseSdkFailureUrl(): string | null {
   return _sdkFailureUrl;
 }
 
+/** The files behind the imports in loadSdk(); vite.config.ts fills it in. */
+declare const __SDK_FILES__: string[];
+
 async function loadSdk(): Promise<FirebaseCompat> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       (async () => {
+        await downloadFirst(__SDK_FILES__);
         const appModule = await import('firebase/compat/app');
         await Promise.all([
           import('firebase/compat/firestore'),
@@ -229,16 +234,20 @@ export function getAuthUid(): string | null {
   return _authUid;
 }
 
-/** Recover only the original authenticated identity; never create an old account. */
+/**
+ * Recover only the original authenticated identity; never create an old account.
+ * Null means there is none. On the PWA an unanswered sign-in check throws instead, so the import is retried.
+ */
 export async function getLegacyProfileDb(sourcePlayerId: string | null): Promise<FirestoreDbLike | null> {
   if (!sourcePlayerId || !_legacyApp || ACTIVE_EDITION === 'legacy') return null;
   const auth = _legacyApp.auth();
   if (!auth.currentUser) {
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const observer = { unsubscribe: () => {} };
       const timer = setTimeout(() => {
         observer.unsubscribe();
-        resolve();
+        if (ACTIVE_EDITION === 'pwa') reject(new Error('Original sign-in check timed out'));
+        else resolve();
       }, 4000);
       observer.unsubscribe = auth.onAuthStateChanged(() =>
         queueMicrotask(() => {

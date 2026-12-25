@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FirestoreDbLike } from '../src/game/state';
-import type { FirestoreDocRef, FirestoreTransaction } from '../src/firebase/types';
+import { memoryDb } from './helpers/memoryFirestore';
 
 const fixture = vi.hoisted(() => ({
   legacyDb: null as FirestoreDbLike | null,
@@ -21,89 +21,8 @@ vi.mock('../src/firebase/runtime', () => ({
   signOutLegacySession: fixture.signOutLegacy,
 }));
 vi.mock('../src/data/dataRegistry', () => ({
-  getAllLevels: () => [{ id: 7, puzzle: fixture.puzzle, stars: 1, difficultyName: 'Test' }],
+  getAllLevels: () => [{ id: 7, puzzle: fixture.puzzle, stars: 1, difficultyName: 'Test', displayName: 'Test 7' }],
 }));
-
-function memoryDb(initial: Record<string, Record<string, unknown>> = {}) {
-  const data = new Map(Object.entries(initial));
-  const deleted: string[] = [];
-  let failingPath: string | null = null;
-  function doc(path: string): FirestoreDocRef {
-    const ref = {
-      async get() {
-        return { exists: data.has(path), data: () => data.get(path), id: path.split('/').at(-1)!, ref };
-      },
-      async set(value: Record<string, unknown>, options?: { merge?: boolean }) {
-        if (path === failingPath) throw new Error('offline');
-        data.set(path, options?.merge ? { ...data.get(path), ...value } : value);
-      },
-      async update(value: Record<string, unknown>) {
-        data.set(path, { ...data.get(path), ...value });
-      },
-      async delete() {
-        data.delete(path);
-        deleted.push(path);
-      },
-      collection: (name: string) => collection(`${path}/${name}`),
-      onSnapshot: () => () => {},
-    };
-    return ref;
-  }
-  function collection(path: string, filter?: (value: Record<string, unknown>) => boolean) {
-    const query = {
-      doc: (id: string) => doc(`${path}/${id}`),
-      async get() {
-        const docs = await Promise.all(
-          [...data.keys()]
-            .filter(
-              (key) =>
-                key.startsWith(`${path}/`) &&
-                !key.slice(path.length + 1).includes('/') &&
-                (!filter || filter(data.get(key)!)),
-            )
-            .map((key) => doc(key).get()),
-        );
-        return {
-          docs,
-          size: docs.length,
-          exists: !!docs.length,
-          data: () => undefined,
-          forEach: docs.forEach.bind(docs),
-        };
-      },
-      where: (field: string, _op: string, value: unknown) => collection(path, (item) => item[field] === value),
-      orderBy: () => query,
-      limit: () => query,
-      onSnapshot: () => () => {},
-    };
-    return query;
-  }
-  const db = {
-    collection,
-    async runTransaction<T>(callback: (tx: FirestoreTransaction) => Promise<T>) {
-      const tx: FirestoreTransaction = {
-        get: (ref) => ref.get(),
-        set(ref, value) {
-          void ref.set(value);
-          return tx;
-        },
-        update(ref, value) {
-          void ref.update(value);
-          return tx;
-        },
-      };
-      return callback(tx);
-    },
-  } as unknown as FirestoreDbLike;
-  return {
-    db,
-    data,
-    deleted,
-    fail: (path: string | null) => {
-      failingPath = path;
-    },
-  };
-}
 
 beforeEach(() => {
   vi.resetModules();
@@ -287,6 +206,7 @@ describe('edition isolation and preservation', () => {
     expect(getLifetimeDuoProfile()).toMatchObject({ wins: 11, currentStreak: 6, bestStreak: 6 });
     await client.hydratePlayerProfileFromCloud();
     expect(getLifetimeDuoProfile().wins).toBe(11);
+    expect(await client.syncPlayerProgressToCloud()).toBe(true); // The PWA uploads in the background.
     const saved = target.data.get('editions/pwa/player_profiles/p_new-owner')!;
     expect(saved.journey).toMatchObject({ duoProfile: { wins: 2 }, pwaBaselineProfile: { wins: 9 } });
     expect(source.deleted).toHaveLength(0);

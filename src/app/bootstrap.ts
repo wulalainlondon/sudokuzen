@@ -19,6 +19,7 @@ import {
   hydratePlayerProfileFromCloud,
   installPlayerCloudSyncBridge,
   isPlayerCloudHydrated,
+  startCloudSyncRecovery,
   whenFirebaseReady,
 } from '../firebase/client';
 import type { SudokuWindow } from '../facade/windowTypes';
@@ -76,9 +77,10 @@ export function bootstrapApp(): void {
       // upgrade. Refresh the entry gates immediately so returning players do
       // not need to reload before their previously available modes reopen.
       syncJourneyHome();
-      // IMPORTANT: hydrate MUST complete before bridge activates.
-      // Otherwise the bridge pushes empty localStorage to cloud,
-      // overwriting the remote profile.
+      // IMPORTANT: never upload before the cloud profile was read once, or an
+      // empty localStorage would overwrite it. The bridge is installed after
+      // the load attempt even when that failed: a sync always loads the profile
+      // first, and new records must be able to trigger the retry.
       hydratePlayerProfileFromCloud().finally(() => {
         installPlayerCloudSyncBridge();
         if (!isPlayerCloudHydrated()) cloudSetupStarted = false;
@@ -94,6 +96,7 @@ export function bootstrapApp(): void {
     void whenFirebaseReady().then((ready) => {
       if (ready) setupCloud();
     });
+    startCloudSyncRecovery();
     mountReactStrangler();
     installLegacyTeachBridge();
   } catch (e: unknown) {

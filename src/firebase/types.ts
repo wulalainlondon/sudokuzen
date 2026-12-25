@@ -18,7 +18,11 @@ export interface FirestoreSnap {
 
 export interface FirestoreTransaction {
   get(ref: FirestoreDocRef): Promise<FirestoreDoc>;
-  set(ref: FirestoreDocRef, data: Record<string, unknown>): FirestoreTransaction;
+  set(
+    ref: FirestoreDocRef,
+    data: Record<string, unknown>,
+    options?: { merge?: boolean; mergeFields?: string[] },
+  ): FirestoreTransaction;
   update(ref: FirestoreDocRef, data: Record<string, unknown>): FirestoreTransaction;
 }
 

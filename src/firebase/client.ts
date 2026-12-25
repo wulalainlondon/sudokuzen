@@ -12,6 +12,9 @@ import { getAllLevels } from '../data/dataRegistry';
 import { t } from '../i18n/t';
 import { getEquippedTitleDisplay } from '../features/titles';
 import type { FirestoreDoc, FirestoreTransaction } from './types';
+import { LONG_RETRY_MS, READ_TIMEOUT_MS, createCloudSync, withTimeout, type CloudSyncOutcome } from './cloudSync';
+import type { ReplayKind } from './replaySync';
+import { loadReplaySync } from './replaySyncLoader';
 import type { SudokuWindow } from '../facade/windowTypes';
 import {
   callDuoFunction,
@@ -39,11 +42,13 @@ interface ClassicRecord {
   stars: number;
   replayHistory: unknown[];
   techKey?: string;
+  replayId?: string;
 }
 interface SpeedRecord {
   time: number;
   submissions: number;
   replayHistory: unknown[];
+  replayId?: string;
 }
 type GenericRecordMap = Record<string, ClassicRecord | SpeedRecord>;
 
@@ -71,6 +76,9 @@ const SAVE_KEY_PATTERN = /^sudoku_(speed_)?save_(\d+)$/;
 const PROFILE_SAVE_SUBCOLLECTION = 'game_saves';
 const PROGRESS_SYNC_DEBOUNCE_MS = 1200;
 const SAVE_SYNC_DEBOUNCE_MS = 800;
+const INIT_TIMEOUT_MS = 30_000;
+const LEGACY_IMPORT_TIMEOUT_MS = 60_000;
+const DELETE_DRAIN_TIMEOUT_MS = 60_000;
 const PROFILE_SYNC_KEYS: Set<string> = new Set([
   SK.RECORDS,
   SK.SPEED_RECORDS,
@@ -95,6 +103,51 @@ const pendingSaveSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let _bridgeInstalled = false;
 let _hydrateComplete = false;
 let _hydratePromise: Promise<void> | null = null;
+let _hydrateGeneration = 0;
+let _hydrateFailed = false;
+let _legacyImportFailed = false;
+let _legacyImportPromise: Promise<void> | null = null;
+/** When the history backup should run next; null while there is nothing to back up. */
+let _legacyHistoryDueAt: number | null = null;
+/** The cloud backup did not fit on this device, so what is stored here must not replace it. */
+let _legacyHistoryIncomplete = false;
+let _legacyHistoryPromise: Promise<void> | null = null;
+let _profileToRestore: Record<string, unknown> | null = null;
+let _replayRestorePromise: Promise<void> | null = null;
+let _storingFromCloud = false;
+const cloudSync = createCloudSync(attemptCloudSync);
+
+/** Only the PWA gives up on slow requests; other editions keep their original flow. */
+function bounded<T>(promise: Promise<T>, ms = READ_TIMEOUT_MS): Promise<T> {
+  return ACTIVE_EDITION === 'pwa' ? withTimeout(promise, ms) : promise;
+}
+
+/** The PWA must see what the server holds: an offline cache answers with an empty list. */
+function readFromServer<T>(source: { get(options?: { source: 'server' }): Promise<T> }, ms?: number): Promise<T> {
+  return ACTIVE_EDITION === 'pwa' ? bounded(source.get({ source: 'server' }), ms) : source.get();
+}
+
+/** On the PWA, copying cloud data to this device must not start another sync. */
+function storeFromCloud(write: () => void): void {
+  _storingFromCloud = ACTIVE_EDITION === 'pwa';
+  try {
+    write();
+  } finally {
+    _storingFromCloud = false;
+  }
+}
+
+/** On the PWA, full device storage does not undo a finished cloud read: every sync merges the cloud copy again. */
+function storeIfPossible(write: () => void): boolean {
+  try {
+    write();
+    return true;
+  } catch (error) {
+    if (ACTIVE_EDITION !== 'pwa') throw error;
+    console.warn('Cloud data does not fit on this device:', error);
+    return false;
+  }
+}
 
 export function isPlayerCloudHydrated(): boolean {
   return _hydrateComplete;
@@ -169,6 +222,13 @@ function toInt(value: unknown, fallback = 0): number {
   return Math.floor(n);
 }
 
+/** Keep a cloud replay reference only in the PWA and only when it names this exact score. */
+function replayReference(raw: Record<string, unknown>, time: number, score: number): { replayId?: string } {
+  return ACTIVE_EDITION === 'pwa' && typeof raw.replayId === 'string' && raw.replayId.endsWith(`_${time}_${score}`)
+    ? { replayId: raw.replayId }
+    : {};
+}
+
 function normalizeClassicRecord(raw: unknown): ClassicRecord | null {
   if (typeof raw === 'number') {
     return { time: Math.max(0, toInt(raw)), stars: 1, replayHistory: [] };
@@ -182,6 +242,7 @@ function normalizeClassicRecord(raw: unknown): ClassicRecord | null {
     stars,
     replayHistory,
     ...(typeof raw.techKey === 'string' && raw.techKey.length <= 64 ? { techKey: raw.techKey } : {}),
+    ...replayReference(raw, time, stars),
   };
 }
 
@@ -190,7 +251,7 @@ function normalizeSpeedRecord(raw: unknown): SpeedRecord | null {
   const time = Math.max(0, toInt(raw.time));
   const submissions = Math.max(1, toInt(raw.submissions, 1));
   const replayHistory = sanitizeReplayHistory(raw.replayHistory);
-  return { time, submissions, replayHistory };
+  return { time, submissions, replayHistory, ...replayReference(raw, time, submissions) };
 }
 
 function normalizeRecordMap(raw: unknown, mode: 'classic' | 'speed'): GenericRecordMap {
@@ -221,6 +282,14 @@ function pickBetterSpeed(a: unknown, b: unknown): SpeedRecord | null {
   return ra.time <= rb.time ? ra : rb;
 }
 
+/** Two copies of the same score: a replay (or its reference) on either side is enough. */
+function withSameScoreReplay<T extends ClassicRecord | SpeedRecord>(best: T, remote: T | undefined): T {
+  const score = (record: ClassicRecord | SpeedRecord) => ('stars' in record ? record.stars : record.submissions);
+  if (!remote || best.replayHistory.length || best.time !== remote.time || score(best) !== score(remote)) return best;
+  if (remote.replayHistory.length) return { ...best, replayHistory: remote.replayHistory };
+  return remote.replayId && !best.replayId ? { ...best, replayId: remote.replayId } : best;
+}
+
 function mergeRecordMaps(
   localMap: GenericRecordMap,
   remoteMap: GenericRecordMap,
@@ -230,7 +299,7 @@ function mergeRecordMaps(
   for (const [levelId, localRec] of Object.entries(localMap)) {
     const better =
       mode === 'classic' ? pickBetterClassic(localRec, out[levelId]) : pickBetterSpeed(localRec, out[levelId]);
-    if (better) out[levelId] = better;
+    if (better) out[levelId] = ACTIVE_EDITION === 'pwa' ? withSameScoreReplay(better, remoteMap[levelId]) : better;
   }
   return out;
 }
@@ -362,19 +431,19 @@ function readLocalSettings(): {
   };
 }
 
-function applyRemoteSettingsIfMissing(remote: unknown): void {
+function applyRemoteSettingsIfMissing(remote: unknown, set: (key: string, value: string) => void): void {
   if (!isPlainObject(remote)) return;
   if (localStorage.getItem(SK.SPEEDRUN) === null && typeof remote.speedrun === 'boolean') {
-    localStorage.setItem(SK.SPEEDRUN, String(remote.speedrun));
+    set(SK.SPEEDRUN, String(remote.speedrun));
   }
   if (localStorage.getItem(SK.SKILL_MODE) === null && typeof remote.skillMode === 'boolean') {
-    localStorage.setItem(SK.SKILL_MODE, String(remote.skillMode));
+    set(SK.SKILL_MODE, String(remote.skillMode));
   }
   if (localStorage.getItem(SK.THEME) === null && typeof remote.theme === 'string' && remote.theme.trim()) {
-    localStorage.setItem(SK.THEME, remote.theme.trim());
+    set(SK.THEME, remote.theme.trim());
   }
   if (localStorage.getItem(SK.LAST_LEVEL) === null && Number.isFinite(Number(remote.lastLevel))) {
-    localStorage.setItem(SK.LAST_LEVEL, String(Math.max(1, toInt(remote.lastLevel, 1))));
+    set(SK.LAST_LEVEL, String(Math.max(1, toInt(remote.lastLevel, 1))));
   }
 }
 
@@ -632,7 +701,153 @@ export async function syncAchievementsToCloud(achievements: AchievementMap): Pro
   }
 }
 
+function mergeCompleted(key: string, remote: unknown): Record<string, boolean> {
+  const merged = { ...readJson<Record<string, boolean>>(key, {}) };
+  if (isPlainObject(remote)) for (const [id, done] of Object.entries(remote)) if (done === true) merged[id] = true;
+  return merged;
+}
+
+function mergeTechniques(remote: unknown): string[] {
+  const all = [...readJson<unknown[]>(SK.TECHNIQUES_USED, []), ...(Array.isArray(remote) ? remote : [])];
+  return [...new Set(all.filter((value): value is string => typeof value === 'string'))];
+}
+
+const REPLAY_TABLES: Record<ReplayKind, { key: string; mode: 'classic' | 'speed' }> = {
+  classic: { key: SK.RECORDS, mode: 'classic' },
+  speed: { key: SK.SPEED_RECORDS, mode: 'speed' },
+  practice: { key: SK.PRACTICE_RECORDS, mode: 'classic' },
+  duo: { key: SK.DUO_PUZZLE_RECORDS, mode: 'classic' },
+};
+
+function readReplayTable(kind: ReplayKind): GenericRecordMap {
+  const { key, mode } = REPLAY_TABLES[kind];
+  return normalizeRecordMap(readJson<Record<string, unknown>>(key, {}), mode);
+}
+
+/** PWA profile fields (keyed by their Firestore field path) outside the record tables, merged with the copy read in the same transaction. */
+function mergeCloudFields(cloud: Record<string, unknown>, ownerUid: string): Record<string, unknown> {
+  const { playerId, alias } = getPlayerIdentity();
+  const journey = isPlainObject(cloud.journey) ? cloud.journey : {};
+  const localWild = readJson<Partial<WildProfile>>(SK.WILD_PROFILE, {});
+  // A setting this device never stored must not erase the cloud value.
+  const localSettings = Object.fromEntries(Object.entries(readLocalSettings()).filter(([, value]) => value !== null));
+  return {
+    playerId,
+    ownerUid,
+    alias,
+    achievements: mergeAchievementMaps(
+      sanitizeAchievementMap(readJson(SK.ACHIEVEMENTS, {})),
+      sanitizeAchievementMap(cloud.achievements),
+    ),
+    settings: { ...(isPlainObject(cloud.settings) ? cloud.settings : {}), ...localSettings },
+    progressUpdatedAt: firebaseServerTimestamp(),
+    'journey.teachRead': mergeCompleted(SK.TEACH_READ, journey.teachRead),
+    'journey.practiceDone': mergeCompleted(SK.PRACTICE_DONE, journey.practiceDone),
+    'journey.techniquesUsed': mergeTechniques(journey.techniquesUsed),
+    'journey.wildProfile':
+      isPlainObject(journey.wildProfile) && Object.keys(journey.wildProfile).length
+        ? mergeWildProfiles(journey.wildProfile as Partial<WildProfile>, localWild)
+        : localWild,
+    'journey.duoRecords': mergeLegacyDuoRecords(readJson(SK.DUO_RECORDS, {}), journey.duoRecords),
+    'journey.duoProfile': mergeDuoProfiles(readJson(SK.DUO_PROFILE, {}), journey.duoProfile),
+    'journey.pwaBaselineProfile': mergeDuoProfiles(readJson('sudoku_duo_profile_v2', {}), journey.pwaBaselineProfile),
+    'journey.musicCollection': mergeMusicCollections(getMusicCollection(), journey.musicCollection),
+  };
+}
+
+function isE2eMode(): boolean {
+  return localStorage.getItem('sudoku_e2e_mode') === '1';
+}
+
+/** Parts that failed (profile load, original realm, refused replays) are only tried again in a retry round. */
+async function attemptCloudSync(retry: boolean): Promise<CloudSyncOutcome> {
+  if (isE2eMode()) return 'skipped';
+  if (!(await withTimeout(initFirebase(), INIT_TIMEOUT_MS)) || !gs.db) return 'failed';
+  // Never write before this device has seen the cloud copy.
+  const needsLoad = !!_hydratePromise || !_hydrateComplete;
+  if (needsLoad) {
+    if (!_hydratePromise && _hydrateFailed && !retry) return 'failed';
+    await loadPlayerProfile();
+  }
+  const replaySync = await withTimeout(loadReplaySync(), READ_TIMEOUT_MS);
+  if (cloudSync.isStopped()) return 'skipped';
+  if (!_hydrateComplete) return 'failed';
+  const { playerId } = getPlayerIdentity();
+  const ownerUid = getAuthUid() || (await initAnonymousAuth());
+  if (!ownerUid) return 'failed';
+  const finish = (outcome: CloudSyncOutcome): CloudSyncOutcome => {
+    if (outcome !== 'failed') backUpLegacyHistory();
+    if (outcome !== 'synced') return outcome;
+    if (_legacyImportFailed) return 'partial';
+    replaySync.markSynced(playerId);
+    return outcome;
+  };
+  restoreCloudReplays(replaySync, playerId);
+  // In the background, so it never holds up this device's records. A profile load already includes it.
+  if (retry && !needsLoad && _legacyImportFailed)
+    void importLegacyProfileWithRetry().then(() => {
+      if (_legacyImportFailed) return;
+      syncLocalSaves();
+      window.dispatchEvent(new Event('sudoku:profile-hydrated'));
+      void cloudSync.request(false);
+    });
+  const outcome = await replaySync.syncReplayProfile(
+    {
+      db: gs.db,
+      profile: gs.db.collection(editionCollection('player_profiles')).doc(playerId),
+      playerId,
+      ownerUid,
+      mergeTable: (kind, cloud) => {
+        const { mode } = REPLAY_TABLES[kind];
+        return mergeRecordMaps(readReplayTable(kind), normalizeRecordMap(cloud, mode), mode);
+      },
+      mergeFields: (cloud) => mergeCloudFields(cloud, ownerUid),
+      isStopped: cloudSync.isStopped,
+      onLateReplay: () => void cloudSync.request(false),
+      // While the profile is not loaded, the load decides what happens next.
+      onLateProfile: (check) => void cloudSync.settleLate(() => (_hydrateComplete ? finish(check()) : 'skipped')),
+    },
+    retry,
+  );
+  return finish(outcome);
+}
+
+function reportCloudSyncFailure(): void {
+  if (ACTIVE_EDITION === 'pwa' && !isE2eMode()) cloudSync.noteFailure();
+}
+
+/** PWA only: surface a failed start and retry when the app can reach the cloud again. */
+export function startCloudSyncRecovery(): void {
+  if (ACTIVE_EDITION !== 'pwa') return;
+  window.addEventListener('online', () => cloudSync.nudge());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') cloudSync.nudge();
+  });
+  void withTimeout(initFirebase(), INIT_TIMEOUT_MS)
+    .catch(() => false)
+    .then((ready) => {
+      if (ready) return;
+      // New records must still be able to trigger a retry. Nothing is written before the profile loads.
+      installPlayerCloudSyncBridge();
+      reportCloudSyncFailure();
+    });
+}
+
+/** Replay references belong to the PWA realm; other realms keep their original record shape. */
+function withoutReplayReferences(records: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(records).map(([levelId, record]) => {
+      if (!isPlainObject(record) || !('replayId' in record)) return [levelId, record];
+      const copy = { ...record };
+      delete copy.replayId;
+      return [levelId, copy];
+    }),
+  );
+}
+
 export async function syncPlayerProgressToCloud(): Promise<boolean> {
+  // PWA: retry everything now and report the result. The app itself goes through scheduleProgressSync().
+  if (ACTIVE_EDITION === 'pwa') return cloudSync.request(true);
   if (!gs.firebaseReady || !gs.db) return false;
   if (localStorage.getItem('sudoku_e2e_mode') === '1') return false;
   // Block sync until hydrate finishes, to prevent overwriting cloud data with empty localStorage
@@ -642,7 +857,7 @@ export async function syncPlayerProgressToCloud(): Promise<boolean> {
   if (!ownerUid) return false;
   const records = normalizeRecordMap(readJson<Record<string, unknown>>(SK.RECORDS, {}), 'classic');
   const speedRecords = normalizeRecordMap(readJson<Record<string, unknown>>(SK.SPEED_RECORDS, {}), 'speed');
-  const practiceRecords = readJson<Record<string, unknown>>(SK.PRACTICE_RECORDS, {});
+  const practiceRecords = withoutReplayReferences(readJson<Record<string, unknown>>(SK.PRACTICE_RECORDS, {}));
   const achievements = sanitizeAchievementMap(readJson<AchievementMap>(SK.ACHIEVEMENTS, {}));
   const journey = {
     teachRead: readJson<Record<string, boolean>>(SK.TEACH_READ, {}),
@@ -653,11 +868,6 @@ export async function syncPlayerProgressToCloud(): Promise<boolean> {
     duoPuzzleRecords: normalizeRecordMap(readJson<Record<string, unknown>>(SK.DUO_PUZZLE_RECORDS, {}), 'classic'),
     duoProfile: readJson<Record<string, unknown>>(SK.DUO_PROFILE, {}),
     musicCollection: getMusicCollection(),
-    ...(ACTIVE_EDITION === 'pwa'
-      ? {
-          pwaBaselineProfile: normalizeDuoProfile(readJson('sudoku_duo_profile_v2', {})),
-        }
-      : {}),
   };
   const settings = readLocalSettings();
   try {
@@ -684,11 +894,12 @@ export async function syncPlayerProgressToCloud(): Promise<boolean> {
 }
 
 export function scheduleProgressSync(delayMs = PROGRESS_SYNC_DEBOUNCE_MS): void {
-  if (!gs.firebaseReady || !gs.db) return;
+  if (ACTIVE_EDITION === 'pwa' ? cloudSync.isStopped() : !gs.firebaseReady || !gs.db) return;
   if (_progressSyncTimer) clearTimeout(_progressSyncTimer);
   _progressSyncTimer = setTimeout(() => {
     _progressSyncTimer = null;
-    void syncPlayerProgressToCloud();
+    if (ACTIVE_EDITION === 'pwa') cloudSync.recordsChanged();
+    else void syncPlayerProgressToCloud();
   }, delayMs);
 }
 
@@ -703,7 +914,7 @@ export function installPlayerCloudSyncBridge(): void {
 
   proto.setItem = function setItemPatched(this: Storage, key: string, value: string): void {
     rawSetItem.call(this, key, value);
-    if (this !== window.localStorage) return;
+    if (this !== window.localStorage || _storingFromCloud) return;
     if (SAVE_KEY_PATTERN.test(key)) {
       const payload = getLocalSavePayload(key);
       if (payload) scheduleSaveSync(key, payload);
@@ -829,26 +1040,56 @@ async function importLegacyProfileFromCloud(): Promise<void> {
   const sourceDb = await getLegacyProfileDb(migration.sourcePlayerId);
   if (!sourceDb) return; // Preserve retry eligibility if original auth is unavailable.
   const ref = sourceDb.collection('player_profiles').doc(migration.sourcePlayerId);
-  const doc = await ref.get({ source: 'server' });
+  const doc = await bounded(ref.get({ source: 'server' }), LEGACY_IMPORT_TIMEOUT_MS);
+  if (cloudSync.isStopped()) throw new Error('Import interrupted');
   if (doc.exists) {
-    mergeProfileIntoLocal(doc.data() || {}, true);
-    const saves = await ref.collection(PROFILE_SAVE_SUBCOLLECTION).get();
+    storeFromCloud(() => mergeProfileIntoLocal(doc.data() || {}, true));
+    const saves = await readFromServer(ref.collection(PROFILE_SAVE_SUBCOLLECTION), LEGACY_IMPORT_TIMEOUT_MS);
+    if (cloudSync.isStopped()) throw new Error('Import interrupted');
+    const store = ACTIVE_EDITION === 'pwa' ? writeMigrationJson : writeJson;
     for (const saveDoc of saves.docs) {
       const data = saveDoc.data() || {};
       const key = typeof data.key === 'string' ? data.key : saveDoc.id;
       if (SAVE_KEY_PATTERN.test(key) && isPlainObject(data.payload) && localStorage.getItem(key) === null) {
-        writeJson(key, data.payload);
+        storeFromCloud(() => store(key, data.payload));
       }
     }
   }
   legacySourceRecovered = true;
 }
 
+function importLegacyProfileWithRetry(): Promise<void> {
+  _legacyImportPromise ??= importLegacyProfileFromCloud()
+    .then(
+      () => {
+        if (_legacyImportFailed) _legacyHistoryDueAt = 0;
+        _legacyImportFailed = false;
+      },
+      (error) => {
+        _legacyImportFailed = true;
+        console.warn('Legacy cloud import remains pending:', error);
+      },
+    )
+    .finally(() => {
+      _legacyImportPromise = null;
+    });
+  return _legacyImportPromise;
+}
+
+function backUpLegacyHistory(): void {
+  if (_legacyHistoryDueAt === null || Date.now() < _legacyHistoryDueAt) return;
+  if (_legacyHistoryIncomplete || _legacyHistoryPromise) return;
+  _legacyHistoryDueAt = null;
+  _legacyHistoryPromise = persistLegacyHistoryToCloud().finally(() => {
+    _legacyHistoryPromise = null;
+  });
+}
+
 async function persistLegacyHistoryToCloud(): Promise<void> {
   const migration = readEditionMigration();
   if (!migration || !gs.db || ACTIVE_EDITION === 'legacy' || (migration.cloudImported && ACTIVE_EDITION !== 'pwa'))
     return;
-  if (!(await syncPlayerProgressToCloud())) return;
+  if (ACTIVE_EDITION !== 'pwa' && !(await syncPlayerProgressToCloud())) return;
   const { playerId } = getPlayerIdentity();
   const ownerUid = getAuthUid();
   if (!ownerUid) return;
@@ -865,33 +1106,40 @@ async function persistLegacyHistoryToCloud(): Promise<void> {
     const chunks = Math.ceil(json.length / 200_000);
     const archive = gs.db.collection(editionCollection('player_profiles')).doc(playerId).collection('legacy_history');
     if (digest) {
-      const summary = await archive.doc('summary').get({ source: 'server' });
+      const summary = await bounded(archive.doc('summary').get({ source: 'server' }));
       if (summary.exists && summary.data()?.contentHash === digest) {
         if (legacySourceRecovered) markLegacyCloudImported();
         return;
       }
     }
     for (let index = 0; index < chunks; index++) {
-      await archive.doc(`part_${String(index).padStart(5, '0')}`).set({
+      if (cloudSync.isStopped()) return;
+      await bounded(
+        archive.doc(`part_${String(index).padStart(5, '0')}`).set({
+          ownerUid,
+          playerId,
+          index,
+          payload: json.slice(index * 200_000, (index + 1) * 200_000),
+        }),
+      );
+    }
+    if (cloudSync.isStopped()) return;
+    await bounded(
+      archive.doc('summary').set({
         ownerUid,
         playerId,
-        index,
-        payload: json.slice(index * 200_000, (index + 1) * 200_000),
-      });
-    }
-    await archive.doc('summary').set({
-      ownerUid,
-      playerId,
-      version: 1,
-      chunks,
-      sourceProject: migration.sourceProject,
-      sourceRecovered: legacySourceRecovered,
-      ...(digest ? { contentHash: digest } : {}),
-      updatedAt: firebaseServerTimestamp(),
-    });
+        version: 1,
+        chunks,
+        sourceProject: migration.sourceProject,
+        sourceRecovered: legacySourceRecovered,
+        ...(digest ? { contentHash: digest } : {}),
+        updatedAt: firebaseServerTimestamp(),
+      }),
+    );
     // An interrupted/offline transfer remains retryable. Never remove source data.
     if (legacySourceRecovered) markLegacyCloudImported();
   } catch (error) {
+    _legacyHistoryDueAt = Date.now() + LONG_RETRY_MS;
     console.warn('Legacy history backup remains pending:', error);
   }
 }
@@ -899,19 +1147,22 @@ async function persistLegacyHistoryToCloud(): Promise<void> {
 async function restoreLegacyHistoryFromCloud(playerId: string): Promise<void> {
   if (ACTIVE_EDITION === 'legacy' || !gs.db) return;
   const ref = gs.db.collection(editionCollection('player_profiles')).doc(playerId).collection('legacy_history');
-  const summary = await ref.doc('summary').get();
+  const summary = await bounded(ref.doc('summary').get());
   if (!summary.exists) return;
   const count = summary.data()?.chunks;
   if (!Number.isInteger(count) || Number(count) < 1 || Number(count) > 200) return;
   const parts: string[] = [];
   for (let index = 0; index < Number(count); index++) {
-    const part = await ref.doc(`part_${String(index).padStart(5, '0')}`).get();
+    const part = await bounded(ref.doc(`part_${String(index).padStart(5, '0')}`).get());
     const payload = part.data()?.payload;
     if (typeof payload !== 'string') throw new Error('Incomplete legacy history backup');
     parts.push(payload);
   }
   const history: unknown = JSON.parse(parts.join(''));
-  if (isPlainObject(history)) mergeLegacyHistoryIntoLocal(history);
+  if (isPlainObject(history) && !cloudSync.isStopped())
+    storeFromCloud(() => {
+      _legacyHistoryIncomplete = !storeIfPossible(() => mergeLegacyHistoryIntoLocal(history));
+    });
 }
 
 function mergeProfileIntoLocal(data: Record<string, unknown>, legacy = false): void {
@@ -932,7 +1183,10 @@ function mergeProfileIntoLocal(data: Record<string, unknown>, legacy = false): v
   const mergedAchievements = mergeAchievementMaps(localAchievements, remoteAchievements);
   if (!sameAchievementMaps(localAchievements, mergedAchievements)) store(SK.ACHIEVEMENTS, mergedAchievements);
 
-  applyRemoteSettingsIfMissing(data.settings);
+  applyRemoteSettingsIfMissing(data.settings, (key, value) => {
+    if (legacy) localStorage.setItem(key, value);
+    else storeIfPossible(() => localStorage.setItem(key, value));
+  });
   const localPractice = normalizeRecordMap(readJson(SK.PRACTICE_RECORDS, {}), 'classic');
   const mergedPractice = mergeRecordMaps(localPractice, normalizeRecordMap(data.practiceRecords, 'classic'), 'classic');
   if (JSON.stringify(localPractice) !== JSON.stringify(mergedPractice)) store(SK.PRACTICE_RECORDS, mergedPractice);
@@ -941,22 +1195,14 @@ function mergeProfileIntoLocal(data: Record<string, unknown>, legacy = false): v
     store(SK.MUSIC_COLLECTION, mergeMusicCollections(getMusicCollection(), journey.musicCollection));
   }
   const journeyKeys: Array<[string, unknown]> = [
-    [SK.TEACH_READ, journey.teachRead],
-    [SK.PRACTICE_DONE, journey.practiceDone],
+    [SK.TEACH_READ, mergeCompleted(SK.TEACH_READ, journey.teachRead)],
+    [SK.PRACTICE_DONE, mergeCompleted(SK.PRACTICE_DONE, journey.practiceDone)],
   ];
-  for (const [key, value] of journeyKeys) {
-    if (!isPlainObject(value)) continue;
-    const local = readJson<Record<string, boolean>>(key, {});
-    const merged = { ...local };
-    for (const [id, completed] of Object.entries(value)) if (completed === true) merged[id] = true;
-    if (JSON.stringify(local) !== JSON.stringify(merged)) store(key, merged);
-  }
-  const localTechniques = readJson<string[]>(SK.TECHNIQUES_USED, []);
-  const remoteTechniques = Array.isArray(journey.techniquesUsed) ? journey.techniquesUsed : [];
-  const techniques = [
-    ...new Set([...localTechniques, ...remoteTechniques].filter((value): value is string => typeof value === 'string')),
-  ];
-  if (JSON.stringify(localTechniques) !== JSON.stringify(techniques)) store(SK.TECHNIQUES_USED, techniques);
+  for (const [key, merged] of journeyKeys)
+    if (JSON.stringify(readJson(key, {})) !== JSON.stringify(merged)) store(key, merged);
+  const techniques = mergeTechniques(journey.techniquesUsed);
+  if (JSON.stringify(readJson(SK.TECHNIQUES_USED, [])) !== JSON.stringify(techniques))
+    store(SK.TECHNIQUES_USED, techniques);
   if (isPlainObject(journey.wildProfile)) {
     const localWild = readJson<Partial<WildProfile>>(SK.WILD_PROFILE, {});
     const mergedWild = mergeWildProfiles(journey.wildProfile as Partial<WildProfile>, localWild);
@@ -966,7 +1212,7 @@ function mergeProfileIntoLocal(data: Record<string, unknown>, legacy = false): v
     mergeLegacyHistoryIntoLocal(journey);
   } else {
     if (ACTIVE_EDITION === 'pwa' && isPlainObject(journey.pwaBaselineProfile)) {
-      writeMigrationJson(
+      writeJson(
         'sudoku_duo_profile_v2',
         mergeDuoProfiles(readJson('sudoku_duo_profile_v2', {}), journey.pwaBaselineProfile),
       );
@@ -998,55 +1244,105 @@ function mergeProfileIntoLocal(data: Record<string, unknown>, legacy = false): v
 }
 
 export async function hydratePlayerProfileFromCloud(): Promise<void> {
-  if (_hydratePromise) return _hydratePromise;
-  _hydratePromise = hydratePlayerProfileInternal().finally(() => {
+  await loadPlayerProfile();
+  if (ACTIVE_EDITION !== 'pwa') return;
+  if (_hydrateComplete) void cloudSync.request(false);
+  else reportCloudSyncFailure();
+}
+
+function loadPlayerProfile(): Promise<void> {
+  _hydratePromise ??= hydratePlayerProfileInternal().finally(() => {
     _hydratePromise = null;
+    _hydrateFailed = !_hydrateComplete;
   });
   return _hydratePromise;
 }
 
+function restoreCloudReplays({ restoreReplays }: Awaited<ReturnType<typeof loadReplaySync>>, playerId: string): void {
+  if (!_profileToRestore || _replayRestorePromise || !gs.db) return;
+  const cloud = _profileToRestore;
+  _profileToRestore = null;
+  _replayRestorePromise = restoreReplays(
+    {
+      profile: gs.db.collection(editionCollection('player_profiles')).doc(playerId),
+      playerId,
+      readTable: readReplayTable,
+      writeTable: (kind, table) => storeFromCloud(() => writeMigrationJson(REPLAY_TABLES[kind].key, table)),
+      isStopped: cloudSync.isStopped,
+    },
+    cloud,
+  )
+    .catch((error) => console.warn('replay restore remains pending:', error))
+    .finally(() => {
+      _replayRestorePromise = null;
+    });
+}
+
+function syncLocalSaves(): void {
+  for (const key of Object.keys(localStorage)) {
+    if (!SAVE_KEY_PATTERN.test(key)) continue;
+    const payload = getLocalSavePayload(key);
+    if (payload) scheduleSaveSync(key, payload, 120);
+  }
+}
+
 async function hydratePlayerProfileInternal(): Promise<void> {
-  if (!gs.firebaseReady || !gs.db) return;
+  if (!gs.firebaseReady || !gs.db || cloudSync.isStopped()) return;
+  const generation = ++_hydrateGeneration;
   _hydrateComplete = false;
   const { playerId } = getPlayerIdentity();
   const ownerUid = getAuthUid() || (await initAnonymousAuth());
   if (!ownerUid) return;
   const docRef = gs.db!.collection(editionCollection('player_profiles')).doc(playerId);
   let hydrated = false;
+  let data: Record<string, unknown> = {};
   try {
-    const doc = await docRef.get({ source: 'server' });
-    await importLegacyProfileFromCloud().catch((error) => console.warn('Legacy cloud import remains pending:', error));
-    const data = doc.exists ? doc.data() || {} : {};
+    const doc = await bounded(docRef.get({ source: 'server' }));
+    await importLegacyProfileWithRetry();
+    if (generation !== _hydrateGeneration) return;
+    data = doc.exists ? doc.data() || {} : {};
 
-    mergeProfileIntoLocal(data);
+    storeFromCloud(() => mergeProfileIntoLocal(data));
     if (doc.exists && ACTIVE_EDITION !== 'legacy') await restoreLegacyHistoryFromCloud(playerId);
 
-    const saveSnap = doc.exists ? await docRef.collection(PROFILE_SAVE_SUBCOLLECTION).get() : { docs: [] };
+    const saveSnap = doc.exists ? await bounded(docRef.collection(PROFILE_SAVE_SUBCOLLECTION).get()) : { docs: [] };
+    if (generation !== _hydrateGeneration) return;
     saveSnap.docs.forEach((saveDoc: FirestoreDoc) => {
       const saveData = saveDoc.data() || {};
       const key = typeof saveData.key === 'string' ? saveData.key : saveDoc.id;
       if (!SAVE_KEY_PATTERN.test(key) || !isPlainObject(saveData.payload)) return;
       if (localStorage.getItem(key) === null) {
-        localStorage.setItem(key, JSON.stringify(saveData.payload));
+        storeFromCloud(() => {
+          storeIfPossible(() => localStorage.setItem(key, JSON.stringify(saveData.payload)));
+        });
       }
     });
 
     hydrated = true;
-    scheduleProgressSync(80);
-    for (const key of Object.keys(localStorage)) {
-      if (!SAVE_KEY_PATTERN.test(key)) continue;
-      const payload = getLocalSavePayload(key);
-      if (payload) scheduleSaveSync(key, payload, 120);
-    }
+    if (ACTIVE_EDITION !== 'pwa') scheduleProgressSync(80);
+    syncLocalSaves();
   } catch (e) {
     console.warn('hydrate player profile failed:', e);
   } finally {
-    _hydrateComplete = hydrated;
+    if (generation === _hydrateGeneration) _hydrateComplete = hydrated;
   }
-  if (hydrated) {
+  if (hydrated && ACTIVE_EDITION === 'pwa') {
+    _legacyHistoryDueAt = 0;
+    _profileToRestore = data;
+    window.dispatchEvent(new Event('sudoku:profile-hydrated'));
+  } else if (hydrated) {
     await persistLegacyHistoryToCloud();
     window.dispatchEvent(new Event('sudoku:profile-hydrated'));
   }
+}
+
+async function waitForCloudSyncToStop(): Promise<void> {
+  await cloudSync.idle();
+  await _hydratePromise;
+  await _legacyImportPromise;
+  await _replayRestorePromise;
+  await _legacyHistoryPromise;
+  await (await loadReplaySync()).waitForReplayWrites();
 }
 
 export async function deletePlayerData(): Promise<void> {
@@ -1066,14 +1362,26 @@ export async function deletePlayerData(): Promise<void> {
       for (const timer of pendingSaveSyncTimers.values()) clearTimeout(timer);
       pendingSaveSyncTimers.clear();
       _hydrateComplete = false;
-      await gs.db.waitForPendingWrites?.();
+      if (ACTIVE_EDITION === 'pwa') {
+        _hydrateGeneration++;
+        cloudSync.stop();
+        await withTimeout(waitForCloudSyncToStop(), DELETE_DRAIN_TIMEOUT_MS);
+      }
+      const pendingWrites = gs.db.waitForPendingWrites?.();
+      if (pendingWrites) await bounded(pendingWrites);
+      // From here on cloud replays disappear; a failed deletion must upload them all again.
+      if (ACTIVE_EDITION === 'pwa') (await loadReplaySync()).clearReplayLedger();
       const profile = gs.db.collection(editionCollection('player_profiles')).doc(playerId);
-      for (const collection of [PROFILE_SAVE_SUBCOLLECTION, 'legacy_history']) {
-        const snap = await profile.collection(collection).get();
-        for (const doc of snap.docs) await doc.ref.delete();
+      const collections = [PROFILE_SAVE_SUBCOLLECTION, 'legacy_history'];
+      if (ACTIVE_EDITION === 'pwa') collections.push('replays');
+      for (const collection of collections) {
+        const { docs } = await readFromServer(profile.collection(collection));
+        // A summary without its parts would make every later load fail, so it goes first.
+        if (ACTIVE_EDITION === 'pwa') docs.sort((a, b) => Number(b.id === 'summary') - Number(a.id === 'summary'));
+        for (const doc of docs) await doc.ref.delete();
       }
       const scores = gs.db.collection(editionCollection('score_owners')).doc(playerId).collection('entries');
-      const snap = await scores.get();
+      const snap = await readFromServer(scores);
       for (const doc of snap.docs) {
         // Use the owner's entry ID, never a document path supplied by profile data.
         await gs.db
@@ -1084,19 +1392,22 @@ export async function deletePlayerData(): Promise<void> {
           .delete();
         await doc.ref.delete();
       }
-      const rooms = await gs.db
-        .collection(editionCollection('duo_ws_rooms'))
-        .where('hostOwnerUid', '==', ownerUid)
-        .get();
+      const rooms = await readFromServer(
+        gs.db.collection(editionCollection('duo_ws_rooms')).where('hostOwnerUid', '==', ownerUid),
+      );
       for (const doc of rooms.docs) await doc.ref.delete();
       const presence = gs.db.collection(editionCollection('presence')).doc(playerId);
-      if ((await presence.get()).exists) await presence.delete();
-      if ((await profile.get()).exists) await profile.delete();
+      if ((await readFromServer(presence)).exists) await presence.delete();
+      if ((await readFromServer(profile)).exists) await profile.delete();
       await deleteCurrentAuthUser();
       await signOutLegacySession().catch((error) => console.warn('Original session sign-out pending:', error));
     } catch (error) {
       gs.firebaseReady = true;
       _hydrateComplete = wasHydrated;
+      if (ACTIVE_EDITION === 'pwa') {
+        _legacyHistoryDueAt = 0;
+        cloudSync.resume();
+      }
       throw error;
     }
   }
